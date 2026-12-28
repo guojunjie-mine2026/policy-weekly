@@ -183,7 +183,7 @@ def price_html(rows):
             '</tr>' % (row["name"], row["price"], color, arrow, row["date"])
         )
     return (
-        '<table style="width:100%;border-collapse:collapse">'
+        '<table style="width:100%%;border-collapse:collapse">'
         '<tr style="color:#888;font-size:12px">'
         '<th style="text-align:left;padding:6px">品种</th>'
         '<th style="text-align:right;padding:6px">元/吨</th>'
