@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""任务二：每日简报。煤炭价格涨跌 + 热度学习内容。
+"""任务二：每日简报。煤炭价格（含前一交易日对比）+ 热度学习内容。
 
 与政策周报完全独立。所需 Secrets：MAIL_USER、MAIL_PASS、MAIL_TO
 """
@@ -32,6 +32,7 @@ HOT_FEEDS = [
 PRICE_FILE = "prices.json"
 HOT_SEEN_FILE = "seen_hot.json"
 MAX_SEEN = 2000
+MAX_HISTORY = 12
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -76,7 +77,6 @@ def get_prices():
         rows.append({
             "name": name,
             "price": m_price.group(1),
-            "change": "",
             "date": m_date.group(1) if m_date else "",
         })
     return rows
@@ -92,23 +92,51 @@ def load_prev_prices():
         return {}
 
 
-def save_prices(rows):
-    data = {r["name"]: {"price": r["price"], "date": r["date"]} for r in rows}
-    with open(PRICE_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
+def normalize_history(value):
+    """兼容旧格式 {"price":..,"date":..} 与新的列表格式。"""
+    if isinstance(value, list):
+        return [x for x in value if isinstance(x, dict) and x.get("date") and x.get("price")]
+    if isinstance(value, dict) and value.get("price"):
+        return [{"date": value.get("date", ""), "price": value["price"]}]
+    return []
 
 
-def apply_change(rows):
-    prev = load_prev_prices()
+def apply_change(rows, prev):
+    """用历史记录算出与前一交易日（日期不同）的差值和幅度。"""
     for r in rows:
-        old = prev.get(r["name"], {}).get("price")
+        hist = normalize_history(prev.get(r["name"]))
+        r["prev"] = ""
+        r["prev_date"] = ""
+        r["diff"] = ""
+        r["pct"] = ""
+        earlier = [h for h in hist if h["date"] != r["date"]]
+        if not earlier:
+            continue
+        last = earlier[-1]
         try:
-            if old and float(old) != 0:
-                pct = (float(r["price"]) - float(old)) / float(old) * 100
-                r["change"] = "0" if abs(pct) < 0.005 else "%.2f" % pct
+            cur = float(r["price"])
+            old = float(last["price"])
         except Exception:
-            r["change"] = ""
+            continue
+        if old == 0:
+            continue
+        r["prev"] = last["price"]
+        r["prev_date"] = last["date"]
+        r["diff"] = cur - old
+        r["pct"] = (cur - old) / old * 100
     return rows
+
+
+def save_prices(rows, prev):
+    for r in rows:
+        hist = normalize_history(prev.get(r["name"]))
+        if hist and hist[-1]["date"] == r["date"]:
+            hist[-1]["price"] = r["price"]
+        else:
+            hist.append({"date": r["date"], "price": r["price"]})
+        prev[r["name"]] = hist[-MAX_HISTORY:]
+    with open(PRICE_FILE, "w", encoding="utf-8") as f:
+        json.dump(prev, f, ensure_ascii=False, indent=1)
 
 
 def parse_feed(url, limit):
@@ -158,37 +186,53 @@ def send_mail(subject, html):
         server.sendmail(user, [to_addr], msg.as_string())
 
 
+def fmt_num(value, signed=False):
+    text = ("%+.2f" if signed else "%.2f") % value
+    return text[:-3] if text.endswith(".00") else text
+
+
 def price_html(rows):
     if not rows:
         return ('<p style="color:#b91c1c;font-size:13px">今日价格未取到，'
                 '可能是来源网站结构变动。</p>')
     cells = []
     for row in rows:
-        change = row["change"]
-        if change in ("", "0"):
-            color, arrow = "#666", "持平"
-        elif change.startswith("-"):
-            color, arrow = "#0a7a3f", "▼ " + change + "%"
+        if row["diff"] == "":
+            diff_text, pct_text, color = "—", "首次记录", "#999"
+        elif abs(row["diff"]) < 0.005:
+            diff_text, pct_text, color = "0", "持平", "#666"
+        elif row["diff"] > 0:
+            diff_text = "+" + fmt_num(row["diff"])
+            pct_text = "+%.2f%%" % row["pct"]
+            color = "#c2410c"
         else:
-            color, arrow = "#c2410c", "▲ " + change + "%"
+            diff_text = fmt_num(row["diff"])
+            pct_text = "%.2f%%" % row["pct"]
+            color = "#0a7a3f"
+        prev_text = ("%s <span style=\"color:#999;font-size:11px\">%s</span>"
+                     % (fmt_num(float(row["prev"])), row["prev_date"])) if row["prev"] else "—"
         cells.append(
             '<tr>'
             '<td style="padding:8px 6px;border-bottom:1px solid #eee;font-size:13px">%s</td>'
+            '<td style="padding:8px 6px;border-bottom:1px solid #eee;font-size:13px;'
+            'color:#666;text-align:right">%s</td>'
             '<td style="padding:8px 6px;border-bottom:1px solid #eee;font-size:15px;'
             'font-weight:600;text-align:right">%s</td>'
             '<td style="padding:8px 6px;border-bottom:1px solid #eee;font-size:13px;'
-            'color:%s;text-align:right">%s</td>'
+            'color:%s;text-align:right;white-space:nowrap">%s</td>'
             '<td style="padding:8px 6px;border-bottom:1px solid #eee;font-size:12px;'
-            'color:#999;text-align:right">%s</td>'
-            '</tr>' % (row["name"], row["price"], color, arrow, row["date"])
+            'color:%s;text-align:right;white-space:nowrap">%s</td>'
+            '</tr>' % (row["name"], prev_text, fmt_num(float(row["price"])),
+                       color, diff_text, color, pct_text)
         )
     return (
         '<table style="width:100%%;border-collapse:collapse">'
         '<tr style="color:#888;font-size:12px">'
         '<th style="text-align:left;padding:6px">品种</th>'
-        '<th style="text-align:right;padding:6px">元/吨</th>'
-        '<th style="text-align:right;padding:6px">较上次</th>'
-        '<th style="text-align:right;padding:6px">报价日期</th></tr>%s</table>'
+        '<th style="text-align:right;padding:6px">前一交易日</th>'
+        '<th style="text-align:right;padding:6px">今日</th>'
+        '<th style="text-align:right;padding:6px">涨跌</th>'
+        '<th style="text-align:right;padding:6px">幅度</th></tr>%s</table>'
     ) % "".join(cells)
 
 
@@ -196,10 +240,11 @@ def main():
     failures = []
 
     prices = []
+    prev_data = load_prev_prices()
     try:
-        prices = apply_change(get_prices())
+        prices = apply_change(get_prices(), prev_data)
         if prices:
-            save_prices(prices)
+            save_prices(prices, prev_data)
     except Exception as exc:
         failures.append("煤炭价格（%s）" % exc)
 
@@ -218,7 +263,7 @@ def main():
             hot_groups.append((name, picked))
     save_seen(seen)
 
-    moved = [r for r in prices if r["change"] not in ("", "0")]
+    moved = [r for r in prices if r["diff"] != "" and abs(r["diff"]) >= 0.005]
     print("价格 %d 条，变动 %d 条，热点 %d 条"
           % (len(prices), len(moved), sum(len(p) for _, p in hot_groups)))
     for f in failures:
@@ -228,9 +273,9 @@ def main():
 
     if moved:
         head = "；".join(
-            "%s %s元(%s%s%%)" % (r["name"], r["price"],
-                                 "涨" if not r["change"].startswith("-") else "跌",
-                                 r["change"].lstrip("-"))
+            "%s %s元(%s%s)" % (r["name"], fmt_num(float(r["price"])),
+                              "+" if r["diff"] > 0 else "",
+                              fmt_num(r["diff"]))
             for r in moved[:2])
     else:
         head = "煤价持平"
@@ -251,12 +296,15 @@ def main():
 
     html = (
         '<div style="font-family:-apple-system,Microsoft YaHei,sans-serif;'
-        'max-width:700px;margin:0 auto;color:#222">'
+        'max-width:760px;margin:0 auto;color:#222">'
         '<h1 style="font-size:19px;margin-bottom:4px">每日简报 %s</h1>'
         '<p style="color:#888;font-size:12px;margin-top:0">煤价 · 新知</p>'
         '<h2 style="font-size:18px;border-left:4px solid #c2410c;'
         'padding-left:10px;margin-top:24px">煤炭价格</h2>%s'
-        '<p style="color:#888;font-size:12px">来源：中国煤炭市场网（CCTD）｜“较上次”为与上一条记录比较</p>'
+        '<p style="color:#888;font-size:12px;line-height:1.7">'
+        '来源：中国煤炭市场网（CCTD）｜单位：元/吨<br>'
+        '“前一交易日”为此前最近一次不同报价日期，括号内为该价格日期；'
+        '涨跌 = 今日 − 前一交易日。</p>'
         '%s'
         '<p style="color:#aaa;font-size:11px;margin-top:28px">'
         '自动抓取，仅标题与链接，请点原文核对。</p></div>'
